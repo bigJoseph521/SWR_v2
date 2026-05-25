@@ -113,18 +113,8 @@ class LaunchSpec:
 
         # ``parameters`` may appear on bundle-shaped payloads; only ``parameters.symbol`` is read
         # for :attr:`symbol` (see ``raw_dict_to_launch_payload``). Other keys inside it are ignored.
-        mode_raw_early = payload.get("mode")
-        allow_backtest_only_keys = (
-            isinstance(mode_raw_early, str) and mode_raw_early == "BACKTEST"
-        )
-        allowed_top_level = (
-            cls._ALLOWED_FIELDS
-            | frozenset({"parameters", "strategy_params", "initial_cash"})
-            | (
-                frozenset({"backtest_job_id"})
-                if allow_backtest_only_keys
-                else frozenset()
-            )
+        allowed_top_level = cls._ALLOWED_FIELDS | frozenset(
+            {"parameters", "strategy_params", "initial_cash"}
         )
         unknown_fields = sorted(set(payload.keys()) - allowed_top_level)
         if unknown_fields:
@@ -277,6 +267,9 @@ class LaunchSpec:
         elif not isinstance(mode_raw, str):
             field_errors["mode"] = "wrong_type_expected_string"
             mode = RuntimeMode.PAPER
+        elif str(mode_raw).strip().upper() == "BACKTEST":
+            field_errors["mode"] = "backtest_mode_not_supported"
+            mode = RuntimeMode.PAPER
         else:
             try:
                 mode = RuntimeMode(mode_raw)
@@ -296,16 +289,8 @@ class LaunchSpec:
             if launch_attempt < 1:
                 field_errors["launch_attempt"] = "must_be_greater_or_equal_to_1"
 
-        if mode is not RuntimeMode.BACKTEST and (
-            ts_start is not None or ts_end is not None
-        ):
-            field_errors["parameters"] = (
-                "ts_start_ts_end_only_allowed_for_backtest_mode"
-            )
-        if mode is RuntimeMode.BACKTEST and (ts_start is None or ts_end is None):
-            field_errors["parameters"] = (
-                "ts_start_and_ts_end_required_for_backtest_mode"
-            )
+        if ts_start is not None or ts_end is not None:
+            field_errors["parameters"] = "ts_start_ts_end_not_supported"
 
         if field_errors:
             raise LaunchSpecValidationError(

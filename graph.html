@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SWR_v2 Knowledge Graph (runtime only)</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.28.1/cytoscape.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0f1117; color: #e6e8ef; }
+    header {
+      padding: 12px 16px; background: #1a1d27; border-bottom: 1px solid #2a2f3d;
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    }
+    h1 { margin: 0; font-size: 1.05rem; font-weight: 600; }
+    .badge { font-size: 0.7rem; background: #32384a; padding: 2px 8px; border-radius: 4px; color: #9aa3b5; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1; }
+    label { font-size: 0.8rem; color: #9aa3b5; }
+    select, input, button {
+      background: #252936; border: 1px solid #3d4455; color: #e6e8ef;
+      padding: 6px 10px; border-radius: 6px; font-size: 0.85rem;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #32384a; }
+    #cy { width: 100%; height: calc(100vh - 56px); }
+    #detail {
+      position: fixed; right: 12px; bottom: 12px; max-width: 380px;
+      background: rgba(26,29,39,0.96); border: 1px solid #3d4455;
+      border-radius: 8px; padding: 12px; font-size: 0.8rem;
+      display: none; max-height: 42vh; overflow: auto;
+    }
+    #detail h3 { margin: 0 0 8px; font-size: 0.95rem; }
+    #detail pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: #b8c0d4; }
+    .stats { font-size: 0.75rem; color: #9aa3b5; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SWR_v2 Knowledge Graph</h1>
+    <span class="badge">runtime/ only · runtime_v2 excluded</span>
+    <div class="controls">
+      <label>Search <input type="search" id="search" placeholder="lifecycle, launch_spec…" /></label>
+      <label>Type
+        <select id="filterType">
+          <option value="">All</option>
+          <option>Concept</option>
+          <option>Module</option>
+          <option>Type</option>
+          <option>Function</option>
+          <option>Schema</option>
+          <option>Resource</option>
+          <option>DesignRationale</option>
+          <option>CrossCuttingConcern</option>
+          <option>Variable</option>
+        </select>
+      </label>
+      <label>Confidence
+        <select id="filterConf">
+          <option value="">All</option>
+          <option>EXTRACTED</option>
+          <option>INFERRED</option>
+          <option>AMBIGUOUS</option>
+        </select>
+      </label>
+      <label>Edge
+        <select id="filterEdge"><option value="">All</option></select>
+      </label>
+      <button type="button" id="fit">Fit</button>
+      <button type="button" id="reset">Reset</button>
+    </div>
+    <span class="stats" id="stats"></span>
+  </header>
+  <div id="cy"></div>
+  <div id="detail"><h3></h3><pre></pre></div>
+
+  <script src="graph.data.js"></script>
+  <script>
+    const TYPE_COLORS = {
+      Concept: '#6c9eff', Module: '#50c878', Type: '#f0a050', Function: '#e07070',
+      Schema: '#c080ff', Resource: '#40c0c0', DesignRationale: '#a0a0a0',
+      CrossCuttingConcern: '#ff80c0', Variable: '#888888',
+    };
+    const EDGE_COLORS = {
+      IMPORTS: '#6c9eff', DEPENDS_ON: '#50c878', CALLS: '#e07070', IMPLEMENTS: '#f0a050',
+      EXTENDS: '#c080ff', PERSISTS_TO: '#40c0c0', DEPLOYS_ON: '#80d0ff', EXPLAINS: '#a0a0a0',
+      CROSS_CUTS: '#ff80c0', SURPRISING_LINK: '#ff4444',
+    };
+
+    let graphData = null;
+    let cy = null;
+
+    async function loadGraph() {
+      if (window.__GRAPH_DATA__) {
+        graphData = window.__GRAPH_DATA__;
+      } else if (location.protocol !== 'file:') {
+        const res = await fetch('graph.json');
+        if (!res.ok) throw new Error('graph.json HTTP ' + res.status);
+        graphData = await res.json();
+      } else {
+        throw new Error('Missing graph.data.js — run: python3 scripts/build_graph.py');
+      }
+      const s = graphData.stats || {};
+      document.getElementById('stats').textContent =
+        `${graphData.nodes.length} nodes · ${graphData.edges.length} edges · ${s.scope || ''}`;
+      const edgeTypes = [...new Set(graphData.edges.map(e => e.type))].sort();
+      const sel = document.getElementById('filterEdge');
+      edgeTypes.forEach(t => {
+        const o = document.createElement('option');
+        o.value = t; o.textContent = t;
+        sel.appendChild(o);
+      });
+      initCy(graphData);
+      bindFilters();
+    }
+
+    function buildElements(data, filters) {
+      const q = (filters.search || '').toLowerCase();
+      const nodeIds = new Set();
+      data.nodes.forEach(n => {
+        if (filters.type && n.type !== filters.type) return;
+        if (q && !`${n.id} ${n.name} ${n.type}`.toLowerCase().includes(q)) return;
+        nodeIds.add(n.id);
+      });
+      const elements = [];
+      data.nodes.forEach(n => {
+        if (!nodeIds.has(n.id)) return;
+        elements.push({
+          data: {
+            id: n.id,
+            label: n.name.length > 30 ? n.name.slice(0, 28) + '…' : n.name,
+            ...n,
+          },
+        });
+      });
+      data.edges.forEach((e, i) => {
+        if (!nodeIds.has(e.source) || !nodeIds.has(e.target)) return;
+        if (filters.confidence && e.confidence !== filters.confidence) return;
+        if (filters.edgeType && e.type !== filters.edgeType) return;
+        elements.push({
+          data: { id: `e${i}`, source: e.source, target: e.target, label: e.type, ...e },
+        });
+      });
+      return elements;
+    }
+
+    function initCy(data) {
+      cy = cytoscape({
+        container: document.getElementById('cy'),
+        elements: buildElements(data, {}),
+        style: [
+          {
+            selector: 'node',
+            style: {
+              'background-color': ele => TYPE_COLORS[ele.data('type')] || '#888',
+              label: 'data(label)',
+              'font-size': 9,
+              color: '#e6e8ef',
+              'text-valign': 'bottom',
+              'text-margin-y': 4,
+              width: ele => (ele.data('import_target') || ele.data('type') === 'Module') ? 36 : 26,
+              height: ele => (ele.data('import_target') || ele.data('type') === 'Module') ? 36 : 26,
+            },
+          },
+          {
+            selector: 'edge',
+            style: {
+              width: 1.5,
+              'line-color': ele => EDGE_COLORS[ele.data('type')] || '#666',
+              'target-arrow-color': ele => EDGE_COLORS[ele.data('type')] || '#666',
+              'target-arrow-shape': 'triangle',
+              'curve-style': 'bezier',
+              opacity: 0.7,
+              label: ele => ele.data('type') === 'SURPRISING_LINK' ? '!' : '',
+              'font-size': 10,
+              color: '#ff6666',
+            },
+          },
+          { selector: ':selected', style: { 'border-width': 3, 'border-color': '#fff' } },
+        ],
+        layout: {
+          name: 'cose',
+          animate: false,
+          padding: 40,
+          nodeRepulsion: 9000,
+          idealEdgeLength: 110,
+        },
+      });
+      cy.on('tap', 'node', evt => showDetail(evt.target.data()));
+      cy.on('tap', 'edge', evt => showDetail(evt.target.data()));
+      cy.on('tap', evt => { if (evt.target === cy) hideDetail(); });
+    }
+
+    function showDetail(d) {
+      const box = document.getElementById('detail');
+      box.style.display = 'block';
+      box.querySelector('h3').textContent = d.name || d.label || d.id;
+      const copy = { ...d };
+      delete copy.label;
+      box.querySelector('pre').textContent = JSON.stringify(copy, null, 2);
+    }
+
+    function hideDetail() {
+      document.getElementById('detail').style.display = 'none';
+    }
+
+    function applyFilters() {
+      const filters = {
+        search: document.getElementById('search').value,
+        type: document.getElementById('filterType').value,
+        confidence: document.getElementById('filterConf').value,
+        edgeType: document.getElementById('filterEdge').value,
+      };
+      cy.elements().remove();
+      cy.add(buildElements(graphData, filters));
+      cy.layout({ name: 'cose', animate: false, padding: 40 }).run();
+    }
+
+    function bindFilters() {
+      ['search', 'filterType', 'filterConf', 'filterEdge'].forEach(id => {
+        document.getElementById(id).addEventListener('input', applyFilters);
+        document.getElementById(id).addEventListener('change', applyFilters);
+      });
+      document.getElementById('fit').addEventListener('click', () => cy.fit(undefined, 40));
+      document.getElementById('reset').addEventListener('click', () => {
+        ['search', 'filterType', 'filterConf', 'filterEdge'].forEach(id => {
+          document.getElementById(id).value = '';
+        });
+        applyFilters();
+      });
+    }
+
+    loadGraph().catch(err => {
+      document.getElementById('cy').innerHTML =
+        '<p style="padding:24px">Failed to load graph.<br><br>' +
+        'Run <code>python3 scripts/build_graph.py</code><br><br>' +
+        '<small>' + (err.message || err) + '</small></p>';
+      console.error(err);
+    });
+  </script>
+</body>
+</html>

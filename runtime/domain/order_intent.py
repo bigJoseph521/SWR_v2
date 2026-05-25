@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from runtime.domain.entity import (
+from runtime.domain.enums import (
     OrderIntentSide,
     OrderIntentType,
     RuntimeMode,
@@ -194,8 +194,8 @@ class OrderIntent:
             else:
                 object.__setattr__(self, "order_intent_id", oid.strip())
 
-    def validate_for_oms_submission(self) -> None:
-        """No-op hook before risk / OMS wire egress; :class:`OrderIntent` is validated in ``__post_init__``."""
+    def validate_for_risk_submission(self) -> None:
+        """No-op hook before risk-service wire egress; :class:`OrderIntent` is validated in ``__post_init__``."""
         return None
 
     def to_dict(self) -> dict[str, Any]:

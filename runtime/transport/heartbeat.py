@@ -9,8 +9,6 @@ from datetime import datetime, timezone
 from typing import Any, Final, Literal, Mapping, cast
 from urllib.parse import urljoin
 
-from runtime.domain.enums import RuntimeMode
-
 SrmStatusSource = Literal["HEARTBEAT", "UPDATE"]
 
 _LOG = logging.getLogger(__name__)
@@ -300,10 +298,6 @@ class SrmHeartbeatHttpClient:
             raise ValueError("signal envelope must include identity mapping")
         if not isinstance(payload, Mapping):
             raise ValueError("signal envelope must include payload mapping")
-
-        mode = str(identity.get("mode") or "").strip().upper()
-        if mode == RuntimeMode.BACKTEST.value:
-            return {"accepted": True, "signal_type": "heartbeat", "skipped": True}
 
         if not self._base_url:
             return {

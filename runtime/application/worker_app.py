@@ -38,14 +38,14 @@ class WorkerApp:
         except Exception:
             startup_failed = True
         now_text = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        waiting_reason = "AWAIT_MANAGER_CONTROL"
+        waiting_reason = "AWAIT_FIRST_DATA"
         if startup_failed:
-            waiting_reason = "BOOTSTRAP_FAILED_AWAIT_MANAGER_CONTROL"
+            waiting_reason = "BOOTSTRAP_FAILED_AWAIT_FIRST_DATA"
         runtime_meta = self._lifecycle.runtime_metadata
         launch_attempt_raw: Any = runtime_meta.get("launch_attempt")
         status_message = {
             "event_id": "worker_waiting_for_data",
-            "event_name": "worker.state.waiting_for_manager",
+            "event_name": "worker.state.waiting_for_first_data",
             "event_version": 1,
             "producer": "strategy-worker-runtime",
             "occurred_at": now_text,
@@ -67,13 +67,6 @@ class WorkerApp:
                     self._lifecycle.phase in (WorkerPhase.READY, WorkerPhase.RUNNING)
                     and not self._lifecycle.first_data_received
                 ):
-                    if self._lifecycle.should_stop_for_completed_backtest_job():
-                        self._lifecycle.stop(
-                            emit_termination_signal=True,
-                            termination_reason_code="RUNTIME_JOB_COMPLETED",
-                            termination_message=None,
-                        )
-                        return
                     print("Waiting for data", flush=True)
                     time.sleep(60.0)
             while self._lifecycle.phase in (
@@ -81,18 +74,11 @@ class WorkerApp:
                 WorkerPhase.RUNNING,
                 WorkerPhase.FAILED,
             ):
-                if self._lifecycle.should_stop_for_completed_backtest_job():
-                    self._lifecycle.stop(
-                        emit_termination_signal=True,
-                        termination_reason_code="RUNTIME_JOB_COMPLETED",
-                        termination_message=None,
-                    )
-                    break
                 time.sleep(0.5)
         except KeyboardInterrupt:
             if self._lifecycle.phase not in (
                 WorkerPhase.STOPPED,
-                WorkerPhase.COMPLETED,
+                WorkerPhase.FAILED,
             ):
                 self._lifecycle.stop(
                     emit_termination_signal=True,

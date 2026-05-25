@@ -272,7 +272,7 @@ def bundle_primary_symbol(data: dict[str, Any]) -> str | None:
 
 def effective_bar_timeframe(data: dict[str, Any]) -> str:
     """
-    Bar cadence for backtest historical/replay and for PAPER/LIVE bar tick labeling / stream choice.
+    Bar cadence for PAPER/LIVE bar tick labeling and Redis stream choice.
 
     Precedence: ``parameters.bar_timeframe`` → root ``bar_timeframe`` → ``replay_bar_timeframe`` → ``1m``.
     """
@@ -297,7 +297,7 @@ def extract_runtime_tuning(
     """Optional keys from bundle and/or ``SWR_*`` environment (snake_case).
 
     When ``connectivity_env_only`` is True, stable connectivity keys (gRPC targets, Redis URLs,
-    market-data stream names, backtest Redis knobs, etc.) are read **only** from environment
+    market-data stream names, etc.) are read **only** from environment
     variables with code defaults — not from ``data``. Process-local binds (worker control, replay
     ingress, journals) still read from ``data`` / defaults.
     """
@@ -313,12 +313,6 @@ def extract_runtime_tuning(
             return str(ev).strip() if isinstance(default, str) else ev
         return _scalar(data, data_key, default)
 
-    historical_data_grpc_target = str(
-        _env_or_scalar(
-            "SWR_HISTORICAL_DATA_GRPC_TARGET", "historical_data_grpc_target", ""
-        )
-    ).strip()
-
     def _float_env_or_bundle(env_key: str, data_key: str, default: float) -> float:
         raw_ev = os.environ.get(env_key)
         if raw_ev is not None and str(raw_ev).strip():
@@ -332,12 +326,6 @@ def extract_runtime_tuning(
             return float(_scalar(data, data_key, default))
         except (TypeError, ValueError):
             return default
-
-    historical_data_grpc_timeout_seconds = _float_env_or_bundle(
-        "SWR_HISTORICAL_DATA_GRPC_TIMEOUT_SECONDS",
-        "historical_data_grpc_timeout_seconds",
-        30.0,
-    )
 
     strategy_runtime_manager_base_url = str(
         _env_or_scalar(
@@ -360,14 +348,6 @@ def extract_runtime_tuning(
     heartbeat_log_enabled = _truthy(os.environ.get("SWR_HEARTBEAT_LOG_ENABLED", ""))
     if not heartbeat_log_enabled and not connectivity_env_only:
         heartbeat_log_enabled = _truthy(data.get("heartbeat_log_enabled", False))
-    oms_grpc_target = str(
-        _env_or_scalar("SWR_OMS_GRPC_TARGET", "oms_grpc_target", "")
-    ).strip()
-    oms_grpc_timeout_seconds = _float_env_or_bundle(
-        "SWR_OMS_GRPC_TIMEOUT_SECONDS",
-        "oms_grpc_timeout_seconds",
-        3.0,
-    )
     risk_grpc_target = str(
         _env_or_scalar("SWR_RISK_GRPC_TARGET", "risk_grpc_target", "")
     ).strip()
@@ -516,19 +496,6 @@ def extract_runtime_tuning(
         )
         or "strategy-worker-runtime-worker"
     ).strip()
-    try:
-        backtest_bar_replay_interval_ms = int(
-            os.environ.get("SWR_BACKTEST_BAR_REPLAY_INTERVAL_MS")
-            or (
-                ""
-                if connectivity_env_only
-                else _scalar(data, "backtest_bar_replay_interval_ms", 100)
-            )
-            or 100
-        )
-    except (TypeError, ValueError):
-        backtest_bar_replay_interval_ms = 100
-    backtest_bar_replay_interval_ms = max(0, backtest_bar_replay_interval_ms)
     _ = allow_default_localhost_manager
 
     artifact_local_base_path = str(
@@ -543,15 +510,6 @@ def extract_runtime_tuning(
         "strategy_runtime_manager_base_url": strategy_runtime_manager_base_url,
         "heartbeat_interval_seconds": heartbeat_interval_seconds,
         "heartbeat_log_enabled": heartbeat_log_enabled,
-        "worker_control_grpc_bind": str(
-            _scalar(data, "worker_control_grpc_bind", "127.0.0.1:50051")
-        ),
-        "worker_control_grpc_fallback_ports": str(
-            _scalar(data, "worker_control_grpc_fallback_ports", "")
-        ),
-        "worker_control_grpc_no_fallback": _truthy(
-            data.get("worker_control_grpc_no_fallback", False)
-        ),
         "worker_control_http_bind": str(
             _env_or_scalar(
                 "SWR_WORKER_CONTROL_HTTP_BIND",
@@ -559,42 +517,16 @@ def extract_runtime_tuning(
                 "127.0.0.1:8091",
             )
         ),
-        "replay_ingress_grpc_bind": str(
-            _scalar(data, "replay_ingress_grpc_bind", "127.0.0.1:50061")
-        ),
-        "replay_ingress_grpc_fallback_ports": str(
-            _scalar(data, "replay_ingress_grpc_fallback_ports", "")
-        ),
-        "replay_ingress_grpc_no_fallback": _truthy(
-            data.get("replay_ingress_grpc_no_fallback", False)
-        ),
-        "oms_grpc_target": oms_grpc_target,
-        "oms_grpc_timeout_seconds": oms_grpc_timeout_seconds,
         "risk_grpc_target": risk_grpc_target,
         "risk_grpc_timeout_seconds": risk_grpc_timeout_seconds,
-        "replay_worker_grpc_target": str(
-            _scalar(data, "replay_worker_grpc_target", "")
-        ),
-        "replay_grpc_timeout_seconds": float(
-            _scalar(data, "replay_grpc_timeout_seconds", 3)
-        ),
         "replay_bar_timeframe": effective_bar_timeframe(data),
-        "replay_ingress_trace_payload": _truthy(
-            data.get("replay_ingress_trace_payload", False)
+        "risk_correlation_id": str(
+            _scalar(data, "risk_correlation_id", "")
+            or _scalar(data, "oms_correlation_id", "")
         ),
-        "replay_tick_logging_quiet": _truthy(
-            data.get("replay_tick_logging_quiet", False)
-        ),
-        "oms_correlation_id": str(_scalar(data, "oms_correlation_id", "")),
-        "replay_session_id": str(_scalar(data, "replay_session_id", "")),
         "disable_order_intent_grpc": _truthy(
             data.get("disable_order_intent_grpc", False)
         ),
-        "historical_data_grpc_target": historical_data_grpc_target,
-        "historical_data_grpc_timeout_seconds": historical_data_grpc_timeout_seconds,
-        "state_journal_disable": _truthy(data.get("state_journal_disable", False)),
-        "state_journal_sqlite": str(_scalar(data, "state_journal_sqlite", "")),
-        "state_journal_txt": str(_scalar(data, "state_journal_txt", "")),
         "market_data_redis_url": market_data_redis_url,
         "portfolio_update_redis_url": portfolio_update_redis_url,
         "portfolio_update_enabled": portfolio_update_enabled,
@@ -622,6 +554,5 @@ def extract_runtime_tuning(
         "market_data_redis_use_consumer_group": market_data_redis_use_consumer_group,
         "market_data_consumer_group_prefix": market_data_consumer_group_prefix,
         "market_data_consumer_name_prefix": market_data_consumer_name_prefix,
-        "backtest_bar_replay_interval_ms": backtest_bar_replay_interval_ms,
         "artifact_local_base_path": artifact_local_base_path,
     }

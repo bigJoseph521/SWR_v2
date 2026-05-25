@@ -15,7 +15,7 @@ from runtime.runtime.mode_policy import (
     ModePolicy,
     require_capability,
 )
-from runtime.transport.grpc.control_plane_envelope_log import (
+from runtime.transport.control_plane_envelope_log import (
     BANNER_WR_TO_RM_HTTP,
     write_control_plane_envelope,
 )

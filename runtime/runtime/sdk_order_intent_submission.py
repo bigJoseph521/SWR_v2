@@ -11,7 +11,7 @@ from runtime.domain.errors import (
     WorkerErrorCode,
 )
 from runtime.domain.worker_identity import WorkerIdentity
-from runtime.integration.oms_gateway import OmsGateway
+from runtime.integration.risk_gateway import RiskGateway
 from runtime.runtime.dependencies import RuntimeDependencies
 
 _LOG = logging.getLogger(__name__)
@@ -96,21 +96,21 @@ def _intent_created_at_for_payload(
     return _intent_created_at_sim(intent, clock)
 
 
-def sdk_order_intent_to_oms_grpc_payload(
+def sdk_order_intent_to_risk_grpc_payload(
     intent: Any,
     *,
     launch_spec: LaunchSpec,
     _worker_identity: WorkerIdentity,
     correlation_id: str = "",
 ) -> dict[str, Any]:
-    """Canonical dict for :class:`OmsGrpcClient` / ``risk_worker.proto`` ``OrderIntent``.
+    """Canonical dict for :class:`RiskGrpcClient` / ``risk_worker.proto`` ``OrderIntent``.
 
     ``runtime_id``, ``tenant_id``, ``account_id``, ``job_id``, ``correlation_id``, ``mode``,
     and ``symbol`` match :class:`~runtime.bootstrap.launch_spec.LaunchSpec` (from
     ``strategy_bundle/setting.json`` / bundle launch payload). ``correlation_id`` falls back
-    to the ``correlation_id=`` argument (e.g. env ``oms_correlation_id``) only when the bundle
-    omits it, then to a new UUID hex. ``launch_attempt`` is omitted from this dict; the OMS
-    gRPC client sets extension ``launch_attempt`` to zero.
+    to the ``correlation_id=`` argument (e.g. bundle ``risk_correlation_id``) only when the
+    bundle omits it, then to a new UUID hex. ``launch_attempt`` is omitted from this dict;
+    the risk gRPC client sets extension ``launch_attempt`` to zero.
     """
     cid = _intent_idempotency_key(intent)
     limit = getattr(intent, "limit_price", None)
@@ -140,49 +140,16 @@ def sdk_order_intent_to_oms_grpc_payload(
     }
 
 
-def sdk_order_intent_to_backtest_grpc_payload(
-    intent: Any,
-    *,
-    launch_spec: LaunchSpec,
-    _worker_identity: WorkerIdentity,
-) -> dict[str, Any]:
-    """Payload shape expected by :class:`ReplayGrpcClient.submit_backtest_order_intent`.
-
-    Identity fields ``account_id``, ``runtime_id``, ``job_id``, ``correlation_id``,
-    and ``symbol`` align with :class:`~runtime.bootstrap.launch_spec.LaunchSpec`
-    (bundle ``setting.json``). ``account_id`` uses the same rule as OMS:
-    ``launch_spec.account_id`` or ``launch_spec.trader_id``, else empty string.
-    """
-    cid = _intent_idempotency_key(intent)
-    limit = getattr(intent, "limit_price", None)
-    stop = getattr(intent, "stop_price", None)
-    return {
-        "correlation_id": (launch_spec.correlation_id or "").strip(),
-        "account_id": launch_spec.account_id or launch_spec.trader_id or "",
-        "runtime_id": launch_spec.runtime_id,
-        "job_id": (launch_spec.job_id or "").strip(),
-        "symbol": (launch_spec.symbol or "").strip(),
-        "instrument_id": getattr(intent, "instrument_id", ""),
-        "side": _enum_value(getattr(intent, "side", None)),
-        "order_type": _enum_value(getattr(intent, "order_type", None)),
-        "time_in_force": _enum_value(getattr(intent, "time_in_force", None)),
-        "quantity": _intent_quantity_str(intent),
-        "limit_price": "" if limit is None else str(limit),
-        "stop_price": "" if stop is None else str(stop),
-        "idempotency_key": cid,
-    }
-
-
 def build_sdk_order_intent_submitter(
     *,
     dependencies: RuntimeDependencies,
     launch_spec: LaunchSpec,
     worker_identity: WorkerIdentity,
     on_order_intent_result: (
-        Callable[[Literal["oms", "backtest"], dict[str, Any], dict[str, Any]], None]
+        Callable[[Literal["risk"], dict[str, Any], dict[str, Any]], None]
         | None
     ) = None,
-    oms_correlation_id: str = "",
+    risk_correlation_id: str = "",
     disable_order_intent_grpc: bool = False,
     latest_market_event_at: Callable[[], datetime | None] | None = None,
     allocate_order_intent_id: Callable[[], str] | None = None,
@@ -190,7 +157,7 @@ def build_sdk_order_intent_submitter(
     """
     Returns a callable that submits SDK :class:`OrderIntent` to risk-service gRPC
     (``risk_worker.proto`` / ``OrderIntentService``) for every :class:`RuntimeMode`, or
-    ``None`` when no :class:`~runtime.integration.oms_gateway.OmsGateway` is configured.
+    ``None`` when no :class:`~runtime.integration.risk_gateway.RiskGateway` is configured.
 
     ``latest_market_event_at`` (optional) supplies the timestamp of the latest bar/tick/quote
     for ``payload['created_at']`` and the order intent journal; when it returns ``None``,
@@ -206,11 +173,11 @@ def build_sdk_order_intent_submitter(
         def next_order_intent_id() -> str:
             return str(uuid.uuid4())
 
-    oms = dependencies.oms
-    if not isinstance(oms, OmsGateway):
+    risk = dependencies.risk
+    if not isinstance(risk, RiskGateway):
         return None
-    oms_inner = getattr(oms, "_oms_client", None)
-    can_call_oms = callable(getattr(oms_inner, "submit_order_intent", None))
+    risk_inner = getattr(risk, "_risk_client", None)
+    can_call_risk = callable(getattr(risk_inner, "submit_order_intent", None))
 
     def _submit(intent: Any) -> dict[str, Any]:
         _unavailable = {
@@ -221,11 +188,11 @@ def build_sdk_order_intent_submitter(
         payload: dict[str, Any] = {}
         result: dict[str, Any] = dict(_unavailable)
         try:
-            payload = sdk_order_intent_to_oms_grpc_payload(
+            payload = sdk_order_intent_to_risk_grpc_payload(
                 intent,
                 launch_spec=launch_spec,
                 _worker_identity=worker_identity,
-                correlation_id=oms_correlation_id,
+                correlation_id=risk_correlation_id,
             )
             payload["order_intent_id"] = next_order_intent_id()
             payload["created_at"] = _intent_created_at_for_payload(
@@ -234,10 +201,10 @@ def build_sdk_order_intent_submitter(
                 latest_market_event_at=latest_market_event_at,
             )
             payload["requested_at"] = _worker_local_requested_at()
-            if disable_order_intent_grpc or not can_call_oms:
+            if disable_order_intent_grpc or not can_call_risk:
                 result = dict(_unavailable)
             else:
-                result = oms.submit_order_intent_payload(payload)
+                result = risk.submit_order_intent_payload(payload)
         except Exception:
             _LOG.exception("risk_order_intent_submit_prepare_failed")
             payload = {
@@ -249,13 +216,13 @@ def build_sdk_order_intent_submitter(
             result = dict(_unavailable)
         if on_order_intent_result is not None:
             try:
-                on_order_intent_result("oms", payload, result)
+                on_order_intent_result("risk", payload, result)
             except Exception:
                 _LOG.exception("on_order_intent_result_callback_failed")
         return result
 
     if (
-        not disable_order_intent_grpc and can_call_oms
+        not disable_order_intent_grpc and can_call_risk
     ) or on_order_intent_result is not None:
         return _submit
     return None

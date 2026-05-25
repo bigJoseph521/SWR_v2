@@ -3,9 +3,8 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Protocol
 
-from runtime.domain.enums import RuntimeMode
 from runtime.domain.errors import (
-    RuntimeModeNotSupportedError,
+    WorkerModeNotSupportedError,
     WorkerPolicyViolationError,
 )
 from runtime.runtime.mode_policy import (
@@ -28,8 +27,9 @@ class SystemClock:
     def now(self) -> datetime:
         return datetime.now(timezone.utc)
 
-
 class SimulatedClock:
+    """Used when binding SDK strategy context (PAPER/LIVE with ``_bind_context``)."""
+
     def __init__(self) -> None:
         self._current_time: datetime | None = None
 
@@ -51,12 +51,7 @@ class SimulatedClock:
 
 
 def build_clock(policy: ModePolicy) -> Clock:
-    if policy.mode in (RuntimeMode.PAPER, RuntimeMode.LIVE):
-        require_capability(policy, Capability.WALL_CLOCK)
-        return SystemClock()
-
-    if policy.mode is RuntimeMode.BACKTEST:
-        require_capability(policy, Capability.SIMULATED_CLOCK)
-        return SimulatedClock()
-
-    raise RuntimeModeNotSupportedError(mode=policy.mode.value)
+    require_capability(policy, Capability.WALL_CLOCK)
+    if policy.mode.value not in ("PAPER", "LIVE"):
+        raise WorkerModeNotSupportedError(mode=policy.mode.value)
+    return SystemClock()

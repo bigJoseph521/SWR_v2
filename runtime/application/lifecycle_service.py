@@ -9,9 +9,6 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from runtime.bootstrap.backtest_replay_tick_filter import (
-    skip_backtest_replay_tick_for_ingest,
-)
 from runtime.bootstrap.failures import BootstrapFailure, BootstrapStage
 from runtime.bootstrap.srm_env_status_report import (
     initiate_stop_status_update,
@@ -62,7 +59,6 @@ from runtime.observability.domain_events import (
     emit_bound_domain_event,
 )
 from runtime.observability.logger import RuntimeBoundLogger
-from runtime.persistence.runtime_journal_sink import RuntimeJournalSink
 from runtime.runtime.dependencies import RuntimeDependencies
 from runtime.transport.heartbeat import (
     SRM_STATUS_SOURCE_HEARTBEAT,
@@ -70,15 +66,6 @@ from runtime.transport.heartbeat import (
 )
 from runtime.runtime.sdk_order_intent_submission import (
     build_sdk_order_intent_submitter,
-)
-from runtime.strategy_contract.strategy_params_yaml import (
-    load_warmup_bars_default_for_strategy,
-)
-from runtime.transport.grpc.historical_data_client import (
-    HistoricalDataGrpcClient,
-    build_historical_bar_replay_tick,
-    build_query_historical_request,
-    launch_payload_backtest_symbol,
 )
 
 
@@ -150,85 +137,6 @@ def _extract_market_timestamp(
     return None
 
 
-_REPLAY_DATA_TRACE_MAX_EVENTS = 32
-
-
-def _summarize_replay_event_for_trace(event: Mapping[str, object]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for k in ("event_id", "event_type", "instrument_id", "sequence"):
-        v = event.get(k)
-        if v is not None and v != "":
-            out[k] = v
-    et = event.get("event_time")
-    if et is not None and et != "":
-        out["event_time"] = et
-    ep = event.get("payload")
-    if isinstance(ep, Mapping):
-        for k in (
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "timestamp",
-            "ts",
-            "type",
-            "event_type",
-        ):
-            if ep.get(k) is not None:
-                out[f"payload.{k}"] = ep[k]
-    return out
-
-
-def _print_replay_ingress_data_trace(
-    *,
-    replay_session_id: str,
-    replay_cursor: str,
-    end_of_stream: bool,
-    batch_simulated: datetime | None,
-    event_list: list[Mapping[str, object]],
-) -> None:
-    n = len(event_list)
-    head = event_list[:_REPLAY_DATA_TRACE_MAX_EVENTS]
-    summaries = [_summarize_replay_event_for_trace(e) for e in head]
-    line: dict[str, object] = {
-        "event_name": "replay.data.received",
-        "replay_session_id": replay_session_id,
-        "replay_cursor": replay_cursor,
-        "end_of_stream": end_of_stream,
-        "batch_event_count": n,
-        "simulated_time": (
-            batch_simulated.isoformat().replace("+00:00", "Z")
-            if batch_simulated
-            else None
-        ),
-        "events_sample": summaries,
-    }
-    if n > _REPLAY_DATA_TRACE_MAX_EVENTS:
-        line["events_truncated"] = True
-    print("----------------------------Replay data (trace)-------------", flush=True)
-    print(
-        json.dumps(line, default=str, separators=(",", ":"), ensure_ascii=True),
-        flush=True,
-    )
-
-
-def _backtest_window_bounds(
-    launch_spec: LaunchSpec,
-) -> tuple[datetime, datetime] | None:
-    if launch_spec.mode is not RuntimeMode.BACKTEST:
-        return None
-    ts_start = launch_spec.ts_start
-    ts_end = launch_spec.ts_end
-    if not ts_start or not ts_end:
-        return None
-    lo = _parse_datetime(ts_start)
-    hi = _parse_datetime(ts_end)
-    if lo is None or hi is None:
-        return None
-    return (lo, hi)
-
-
 def _classify_launch_field_errors(
     field_errors: Mapping[str, Any],
 ) -> tuple[list[str], list[str], list[str], dict[str, Any]]:
@@ -297,17 +205,11 @@ class LifecycleService:
         diagnostic_flusher: DiagnosticFlusher | None = None,
         closeables: Sequence[object] = (),
         on_step: Callable[[str], None] | None = None,
-        state_journal: RuntimeJournalSink | None = None,
         worker_runtime_settings: Any | None = None,
-        historical_data_client: HistoricalDataGrpcClient | None = None,
     ) -> None:
         self._launch_spec = launch_spec
         self._launch_payload = dict(launch_payload)
         self._worker_runtime_settings = worker_runtime_settings
-        self._historical_data_client = historical_data_client
-        self._hds_feed_stop = threading.Event()
-        self._hds_feed_thread: threading.Thread | None = None
-        self._hds_driver_started = False
         self._live_md_feed_stop = threading.Event()
         self._live_md_feed_thread: threading.Thread | None = None
         self._live_md_feed_started = False
@@ -325,7 +227,6 @@ class LifecycleService:
         self._diagnostic_flusher = diagnostic_flusher
         self._closeables = list(closeables)
         self._on_step = on_step
-        self._state_journal = state_journal
 
         self._runtime_logger: RuntimeBoundLogger | None = None
         self._runtime_dependencies: RuntimeDependencies | None = None
@@ -341,19 +242,11 @@ class LifecycleService:
         self._startup_steps: list[str] = []
         self._shutdown_steps: list[str] = []
         self._first_data_received = False
-        self._backtest_replay_complete = False
         self._last_data_event_timestamp: datetime | None = None
         self._last_replay_cursor: str = ""
         self._replay_state_lock = threading.Lock()
         self._domain_event_sampler = DomainEventSampler(sample_every=100)
         self._emit_state_message(state=self._phase, level="INFO")
-        if self._state_journal is not None:
-            self._state_journal.record_phase_change(
-                previous_phase=None,
-                phase=self._phase,
-                level="INFO",
-                reason_code=None,
-            )
 
     @property
     def phase(self) -> WorkerPhase:
@@ -372,29 +265,6 @@ class LifecycleService:
         return self._first_data_received
 
     @property
-    def backtest_replay_complete(self) -> bool:
-        return self._backtest_replay_complete
-
-    def should_stop_for_completed_backtest_job(self) -> bool:
-        """
-        True in BACKTEST when the job is finished and the worker should shut down:
-
-        - Replay ingress sent ``end_of_stream``, or
-        - The historical-data driver finished paging bars for ``[ts_start, ts_end]``.
-
-        Callers should invoke :meth:`stop` with ``termination_reason_code="RUNTIME_JOB_COMPLETED"``
-        so ``runtime.terminated`` is distinct from operator stop (``STOP_REQUESTED``) and
-        manager :class:`StopWorker` (acknowledged via gRPC only, no duplicate signal).
-        """
-        if self._shutdown_complete or self._shutdown_in_progress:
-            return False
-        if self._launch_spec.mode is not RuntimeMode.BACKTEST:
-            return False
-        if not self._backtest_replay_complete:
-            return False
-        return self._phase in (WorkerPhase.READY, WorkerPhase.RUNNING)
-
-    @property
     def runtime_metadata(self) -> dict[str, object]:
         return {
             "runtime_id": self._launch_spec.runtime_id,
@@ -407,8 +277,6 @@ class LifecycleService:
 
     def mark_first_data_received(self) -> None:
         self._first_data_received = True
-        if self._state_journal is not None:
-            self._state_journal.record_first_data()
 
     def _market_data_stream_log(
         self,
@@ -602,161 +470,20 @@ class LifecycleService:
         except Exception:
             pass
 
-    def push_replay_context(self, payload: Mapping[str, object]) -> dict[str, object]:
-        if self._runtime_dependencies is None:
-            self._runtime_dependencies = self._runtime_dependencies_initializer()
-        replay_gateway = (
-            self._runtime_dependencies.replay
-            if self._runtime_dependencies is not None
-            else None
-        )
-        if replay_gateway is None:
-            return {
-                "runtime_id": self._launch_spec.runtime_id,
-                "replay_session_id": "",
-                "replay_cursor": "",
-                "consumed_count": 0,
-                "observed_at": _utc_now(),
-            }
-
-        replay_meta = payload.get("replay")
-        replay_meta_dict = dict(replay_meta) if isinstance(replay_meta, Mapping) else {}
-        replay_session_id = str(replay_meta_dict.get("replay_session_id") or "")
-        replay_cursor = str(replay_meta_dict.get("replay_cursor") or "")
-        end_of_stream = bool(payload.get("end_of_stream", False))
-        with self._replay_state_lock:
-            self._last_replay_cursor = replay_cursor
-
-        if (
-            self._launch_spec.mode is RuntimeMode.BACKTEST
-            and self._backtest_replay_complete
-        ):
-            return {
-                "runtime_id": self._launch_spec.runtime_id,
-                "replay_session_id": replay_session_id,
-                "replay_cursor": replay_cursor,
-                "consumed_count": 0,
-                "observed_at": _utc_now(),
-            }
-
-        events = payload.get("events")
-        event_list = (
-            [item for item in events if isinstance(item, Mapping)]
-            if isinstance(events, list)
-            else []
-        )
-        batch_simulated = _parse_datetime(payload.get("simulated_time"))
-        wrs = self._worker_runtime_settings
-        if wrs is not None and getattr(wrs, "replay_ingress_trace_payload", False):
-            _print_replay_ingress_data_trace(
-                replay_session_id=replay_session_id,
-                replay_cursor=replay_cursor,
-                end_of_stream=end_of_stream,
-                batch_simulated=batch_simulated,
-                event_list=event_list,
-            )
-        bounds = _backtest_window_bounds(self._launch_spec)
-
-        consumed = 0
-        last_effective_sim: datetime | None = None
-        for event in event_list:
-            event_payload = event.get("payload")
-            tick_payload = (
-                dict(event_payload) if isinstance(event_payload, Mapping) else {}
-            )
-            tick_payload.setdefault("event_id", event.get("event_id"))
-            tick_payload.setdefault("event_type", event.get("event_type"))
-            tick_payload.setdefault("instrument_id", event.get("instrument_id"))
-            if "type" not in tick_payload and isinstance(
-                tick_payload.get("event_type"), str
-            ):
-                tick_payload["type"] = tick_payload["event_type"]
-            tick_payload.setdefault("sequence", event.get("sequence"))
-            tick_payload.setdefault("event_time", event.get("event_time"))
-
-            event_ts = _extract_market_timestamp(event, tick_payload) or batch_simulated
-            if (
-                self._launch_spec.mode is RuntimeMode.BACKTEST
-                and bounds is not None
-                and event_ts is not None
-            ):
-                lo, hi = bounds
-                if event_ts < lo or event_ts > hi:
-                    continue
-
-            effective_sim = event_ts if event_ts is not None else batch_simulated
-
-            if self._launch_spec.mode is RuntimeMode.BACKTEST:
-                wrs_bt = (
-                    getattr(self._worker_runtime_settings, "replay_bar_timeframe", None)
-                    or "1m"
-                )
-                if skip_backtest_replay_tick_for_ingest(
-                    tick_payload,
-                    expected_bar_timeframe=str(wrs_bt),
-                ):
-                    continue
-
-            strategy_callback = (
-                self._strategy_adapter.on_event
-                if self._strategy_adapter is not None
-                else None
-            )
-            replay_gateway.ingest_replay_tick(
-                tick_payload,
-                simulated_time=effective_sim,
-                strategy_callback=strategy_callback,
-            )
-            consumed += 1
-            if effective_sim is not None:
-                last_effective_sim = effective_sim
-
-        if last_effective_sim is not None:
-            with self._replay_state_lock:
-                self._last_data_event_timestamp = last_effective_sim
-
-        if self._launch_spec.mode is RuntimeMode.BACKTEST and end_of_stream:
-            self._backtest_replay_complete = True
-
-        return {
-            "runtime_id": self._launch_spec.runtime_id,
-            "replay_session_id": replay_session_id,
-            "replay_cursor": replay_cursor,
-            "consumed_count": consumed,
-            "observed_at": _utc_now(),
-        }
-
     def _peek_last_data_event_timestamp(self) -> datetime | None:
         """UTC instant of the latest ingested bar/tick/quote (simulated or live feed)."""
         with self._replay_state_lock:
             return self._last_data_event_timestamp
 
     def record_manager_stop_request_checkpoint(self) -> None:
-        if self._state_journal is None:
-            return
-        stop_at = _utc_now()
-        last_clock: datetime | None = None
-        if self._runtime_dependencies is not None:
-            try:
-                last_clock = self._runtime_dependencies.clock.now()
-            except Exception:
-                last_clock = None
-        with self._replay_state_lock:
-            last_data_event_at = self._last_data_event_timestamp
-            last_replay_cursor = self._last_replay_cursor
-        self._state_journal.record_manager_stop_request(
-            last_data_event_at=last_data_event_at,
-            last_clock_at=last_clock,
-            last_replay_cursor=last_replay_cursor,
-            stop_requested_at=stop_at,
-        )
+        """No-op; stop flow is logged via SRM status and structured domain events."""
+        return
 
     def run(self) -> None:
         self.start()
         if self._phase is WorkerPhase.READY:
             self._set_phase(WorkerPhase.RUNNING)
             self.emit_periodic_heartbeat()
-            self._maybe_start_historical_backtest_driver()
             self._maybe_start_live_market_data_feed()
             self._maybe_start_portfolio_update_feed()
 
@@ -865,19 +592,16 @@ class LifecycleService:
         """
         Tear down the worker. When ``emit_termination_signal`` is False, the
         ``runtime.terminated`` lifecycle signal is not sent (used when shutdown
-        was requested by the runtime manager via ``StopWorker``, which already
-        has the RPC response as the acknowledgement).
+        was requested by the runtime manager (HTTP stop or SIGTERM), which already
+        received the STOPPING status response as acknowledgement).
 
         When ``suppress_stopping_phase_stdout`` is True, the STOPPING phase
         transition is still recorded (including state journal) but does not
         print the Internal State block to stdout—so manager-driven shutdown
-        emits at most one shutdown-style line (STOPPED / ``worker_shutdown_completed``)
-        instead of duplicating semantics with the StopWorker RPC.
+        emits at most one shutdown-style line (STOPPED / ``worker_shutdown_completed``).
 
         ``termination_reason_code`` / ``termination_message`` control the
-        ``runtime.terminated`` payload. Use ``termination_reason_code="RUNTIME_JOB_COMPLETED"``
-        for natural job completion (minimal payload: ``local_state`` + ``reason_code`` only).
-        In ``BACKTEST`` mode that path ends in ``COMPLETED`` (other modes use ``STOPPED``).
+        ``runtime.terminated`` payload.
 
         If ``termination_reason_code`` is omitted: ``ERROR_DETECTED`` when the worker
         is still in ``FAILED`` phase, otherwise ``MANUAL_STOP_REQUESTED``.
@@ -916,13 +640,6 @@ class LifecycleService:
                     if termination_message is not None
                     else "Worker shutdown complete."
                 )
-        elif termination_reason_code == "RUNTIME_JOB_COMPLETED":
-            resolved_reason = normalize_runtime_reason_code("RUNTIME_JOB_COMPLETED")
-            resolved_message = (
-                termination_message
-                if termination_message is not None
-                else "Runtime job completed."
-            )
         else:
             resolved_reason = normalize_runtime_reason_code(termination_reason_code)
             resolved_message = termination_message
@@ -936,9 +653,6 @@ class LifecycleService:
 
         self._record_shutdown_step("stop_portfolio_update_redis_feed")
         self._stop_portfolio_update_feed_worker()
-
-        self._record_shutdown_step("stop_historical_backtest_feed")
-        self._stop_historical_backtest_feed_worker()
 
         self._record_shutdown_step("stop_heartbeat_periodic_jobs")
         if self._periodic_jobs is not None:
@@ -963,11 +677,6 @@ class LifecycleService:
         self._close_downstream_clients()
 
         final_phase = WorkerPhase.STOPPED
-        if (
-            termination_reason_code == "RUNTIME_JOB_COMPLETED"
-            and self._launch_spec.mode is RuntimeMode.BACKTEST
-        ):
-            final_phase = WorkerPhase.COMPLETED
 
         self._record_shutdown_step("emit_worker_shutdown_signal")
         occurred_at = _utc_now()
@@ -993,32 +702,6 @@ class LifecycleService:
         self._shutdown_complete = True
         self._started = False
         return True
-
-    def _maybe_start_historical_backtest_driver(self) -> None:
-        if self._hds_driver_started:
-            return
-        if self._launch_spec.mode is not RuntimeMode.BACKTEST:
-            return
-        if self._historical_data_client is None:
-            return
-        wrs = self._worker_runtime_settings
-        if wrs is None or not str(wrs.historical_data_grpc_target or "").strip():
-            return
-        self._hds_driver_started = True
-        self._hds_feed_stop.clear()
-        thread = threading.Thread(
-            target=self._historical_backtest_driver_worker,
-            name="swr-historical-backtest-feed",
-            daemon=False,
-        )
-        self._hds_feed_thread = thread
-        thread.start()
-
-    def _stop_historical_backtest_feed_worker(self) -> None:
-        self._hds_feed_stop.set()
-        t = self._hds_feed_thread
-        if t is not None and t.is_alive():
-            t.join(timeout=60.0)
 
     def _paper_live_symbol_allowlist(self) -> set[str] | None:
         params = self._launch_payload.get("parameters")
@@ -1551,163 +1234,11 @@ class LifecycleService:
         with self._replay_state_lock:
             apply_fn(msg)
 
-    def _historical_backtest_driver_worker(self) -> None:
-        from runtime.transport.grpc.serializers import (
-            _ensure_generated_proto_path,
-        )
-
-        _ensure_generated_proto_path()
-        import importlib
-
-        historical_data_pb2 = importlib.import_module("historical_data_pb2")
-
-        client = self._historical_data_client
-        wrs = self._worker_runtime_settings
-        if client is None or wrs is None:
-            return
-
-        sym = launch_payload_backtest_symbol(self._launch_payload)
-        if not sym:
-            sym = str(getattr(wrs, "backtest_symbol", "") or "").strip() or None
-        ts_start = self._launch_spec.ts_start
-        ts_end = self._launch_spec.ts_end
-        if not sym or not ts_start or not ts_end:
-            print(
-                "[historical] backtest feed skipped: need parameters.symbol and ts_start/ts_end",
-                flush=True,
-            )
-            return
-
-        adapter = self._strategy_adapter
-        if adapter is None:
-            return
-        warmup_total = load_warmup_bars_default_for_strategy(adapter.strategy_object)
-        timeframe = (wrs.replay_bar_timeframe or "1m").strip() or "1m"
-        page_limit = max(1, int(wrs.historical_bars_page_size))
-        bar_replay_interval_ms = max(
-            0, int(getattr(wrs, "backtest_bar_replay_interval_ms", 100))
-        )
-
-        very_first_page = True
-        while not self._hds_feed_stop.is_set():
-            if self._shutdown_in_progress:
-                break
-            if self._phase not in (WorkerPhase.READY, WorkerPhase.RUNNING):
-                break
-
-            deps = self._runtime_dependencies
-            replay_gateway = deps.replay if deps is not None else None
-            if replay_gateway is None:
-                break
-
-            sa = self._strategy_adapter
-            if sa is None:
-                break
-
-            cursor: str | None = None
-            while not self._hds_feed_stop.is_set():
-                if self._shutdown_in_progress:
-                    return
-                if self._phase not in (WorkerPhase.READY, WorkerPhase.RUNNING):
-                    return
-
-                warmup_bars = warmup_total if very_first_page and not cursor else 0
-                req = build_query_historical_request(
-                    symbol=sym,
-                    timeframe=timeframe,
-                    from_utc=ts_start,
-                    to_utc=ts_end,
-                    limit=page_limit,
-                    cursor=cursor,
-                    warmup_bars=warmup_bars,
-                    historical_data_pb2=historical_data_pb2,
-                )
-                try:
-                    resp: Any = client.query_historical_data(req)
-                except Exception as exc:
-                    print(
-                        f"[historical] QueryHistoricalData failed: {exc!r}", flush=True
-                    )
-                    if self._hds_feed_stop.wait(1.0):
-                        return
-                    continue
-
-                bars = list(resp.bars)
-                meta = resp.metadata
-                has_more = bool(meta.has_more) if meta is not None else False
-                next_cursor = (
-                    str(meta.next_cursor or "").strip() if meta is not None else ""
-                )
-
-                if not bars:
-                    # Until the first bar is replayed, treat empty responses like unprepared
-                    # data (same window as WorkerApp "Waiting for data" for ingress).
-                    if not self._first_data_received:
-                        if self._hds_feed_stop.wait(1.0):
-                            return
-                        continue
-                    if has_more and next_cursor:
-                        cursor = next_cursor
-                        continue
-                    if self._hds_feed_stop.wait(0.25):
-                        return
-                    break
-
-                for i, bar in enumerate(bars):
-                    if self._hds_feed_stop.is_set() or self._shutdown_in_progress:
-                        return
-                    try:
-                        tick = build_historical_bar_replay_tick(
-                            bar=bar,
-                            symbol=sym,
-                            timeframe=timeframe,
-                            sequence=i,
-                        )
-                    except ValueError as exc:
-                        print(f"[historical] skip bar: {exc}", flush=True)
-                        continue
-                    event_ts = _parse_datetime(tick.get("event_time"))
-                    replay_gateway.ingest_replay_tick(
-                        tick,
-                        simulated_time=event_ts,
-                        strategy_callback=sa.on_event,
-                    )
-                    if bar_replay_interval_ms > 0:
-                        if self._hds_feed_stop.wait(bar_replay_interval_ms / 1000.0):
-                            return
-
-                if not self._first_data_received:
-                    if self._hds_feed_stop.wait(1.0):
-                        return
-                    continue
-
-                if very_first_page:
-                    very_first_page = False
-
-                if has_more and next_cursor:
-                    cursor = next_cursor
-                else:
-                    break
-
-            # Inner loop exited without ``return``: no more bars in [ts_start, ts_end] (or empty
-            # tail after first data). Align with replay ingress EOS so WorkerApp can stop.
-            if self._launch_spec.mode is RuntimeMode.BACKTEST:
-                self._backtest_replay_complete = True
-            return
-
     def _rollback_partial_startup(self, error: Exception) -> None:
         reason_code = normalize_runtime_reason_code(
             str(getattr(error, "reason_code", "bootstrap_start_failed"))
         )
         details = self._bootstrap_failure_details(error)
-        failure_at = _utc_now()
-        if self._state_journal is not None:
-            self._state_journal.record_launch_failed_event(
-                occurred_at=failure_at,
-                reason_code=str(reason_code),
-                details=details,
-            )
-
         self._stop_strategy_loop()
         self._close_downstream_clients()
 
@@ -1832,8 +1363,6 @@ class LifecycleService:
         payload: dict[str, Any],
         result: dict[str, Any],
     ) -> None:
-        if self._state_journal is not None:
-            self._state_journal.record_order_intent(source, payload, result)
         if self._launch_spec.mode in (RuntimeMode.PAPER, RuntimeMode.LIVE):
             count, sample = self._domain_event_sampler.next("order_intent_emitted")
             self._emit_domain_event(
@@ -1881,16 +1410,11 @@ class LifecycleService:
             launch_spec=self._launch_spec,
             worker_identity=self._worker_identity,
             on_order_intent_result=self._record_order_intent_for_journal,
-            oms_correlation_id=wrs.oms_correlation_id if wrs is not None else "",
+            risk_correlation_id=wrs.risk_correlation_id if wrs is not None else "",
             disable_order_intent_grpc=(
                 wrs.disable_order_intent_grpc if wrs is not None else False
             ),
             latest_market_event_at=self._peek_last_data_event_timestamp,
-            allocate_order_intent_id=(
-                self._state_journal.allocate_order_intent_id
-                if self._state_journal is not None
-                else None
-            ),
         )
         bridge = build_replay_sdk_bridge(
             strategy=strategy_instance,
@@ -1902,48 +1426,6 @@ class LifecycleService:
             default_timeframe=wrs.replay_bar_timeframe if wrs is not None else "1m",
         )
         return bridge, submitter
-
-    def _emit_backtest_order_submitter_bridge_logs(
-        self, submitter: Callable[[Any], dict[str, Any]] | None
-    ) -> None:
-        log = self._runtime_logger
-        if log is None or self._runtime_dependencies is None:
-            return
-        if submitter is None:
-            log.emit(
-                event_name="runtime.backtest_order_submitter_missing",
-                message=(
-                    "Backtest has no order-intent submitter (risk-service gRPC client "
-                    "unavailable or misconfigured); order_intent_journal will stay empty until "
-                    "this is fixed."
-                ),
-                level=logging.WARNING,
-                event_extras={
-                    "replay_type": type(self._runtime_dependencies.replay).__name__,
-                },
-            )
-            return
-        if self._state_journal is None:
-            log.emit(
-                event_name="runtime.backtest_state_journal_disabled",
-                message=(
-                    "State journal is disabled; order intents are not "
-                    "persisted to order_intent_journal."
-                ),
-                level=logging.WARNING,
-                event_extras={},
-            )
-        else:
-            log.emit(
-                event_name="runtime.backtest_order_intent_journal_ready",
-                message=(
-                    "Backtest order submitter and state journal are active; "
-                    "order intents are written to order_intent_journal when "
-                    "the strategy submits orders."
-                ),
-                level=logging.INFO,
-                event_extras={},
-            )
 
     def _initialize_strategy_coordinator(
         self,
@@ -1968,16 +1450,6 @@ class LifecycleService:
             strategy_instance = symbol() if inspect.isclass(symbol) else symbol
             bridge = None
             if (
-                self._launch_spec.mode is RuntimeMode.BACKTEST
-                and self._runtime_dependencies is not None
-                and isinstance(self._runtime_dependencies.clock, SimulatedClock)
-            ):
-                bridge, submitter = self._make_replay_sdk_bridge(
-                    strategy_instance=strategy_instance,
-                    simulated_clock=self._runtime_dependencies.clock,
-                )
-                self._emit_backtest_order_submitter_bridge_logs(submitter)
-            elif (
                 self._runtime_dependencies is not None
                 and self._launch_spec.mode in (RuntimeMode.PAPER, RuntimeMode.LIVE)
                 and callable(getattr(strategy_instance, "_bind_context", None))
@@ -2036,15 +1508,11 @@ class LifecycleService:
 
     def _record_startup_step(self, step: str) -> None:
         self._startup_steps.append(step)
-        if self._state_journal is not None:
-            self._state_journal.record_startup_step(step)
         if self._on_step is not None:
             self._on_step(step)
 
     def _record_shutdown_step(self, step: str) -> None:
         self._shutdown_steps.append(step)
-        if self._state_journal is not None:
-            self._state_journal.record_shutdown_step(step)
         if self._on_step is not None:
             self._on_step(step)
 
@@ -2161,10 +1629,3 @@ class LifecycleService:
                     )
                 except Exception:
                     pass
-        if self._state_journal is not None:
-            self._state_journal.record_phase_change(
-                previous_phase=previous,
-                phase=phase,
-                level=level,
-                reason_code=reason_code,
-            )

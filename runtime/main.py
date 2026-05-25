@@ -14,8 +14,8 @@ from runtime.application.cooperative_shutdown import (
     CooperativeShutdownCoordinator,
     install_sigterm_handler,
 )
+from runtime.application.worker_stop_application import WorkerStopApplicationImpl
 from runtime.application.dependency_container import build_dependency_container
-from runtime.application.worker_control_application import WorkerControlApplicationImpl
 from runtime.bootstrap.launch_spec import LaunchSpecValidationError
 from runtime.bootstrap.minimal_env_validation import validate_minimal_env_from_environ
 from runtime.bootstrap.srm_env_status_report import (
@@ -32,21 +32,10 @@ from runtime.bootstrap.strategy_bundle_loader import (
 from runtime.config.settings import Settings, load_settings
 from runtime.domain.errors import RuntimeWorkerReasonCode, WorkerErrorCode
 from runtime.integration.manager_gateway import _derive_field_buckets_from_field_errors
-from runtime.transport.grpc.control_plane_envelope_log import (
+from runtime.transport.control_plane_envelope_log import (
     BANNER_WR_TO_RM,
     write_control_plane_envelope,
 )
-from runtime.transport.grpc.historical_data_client import (
-    build_historical_data_grpc_client,
-    print_historical_data_service_connectivity_at_startup,
-)
-from runtime.transport.grpc.oms_client import build_oms_grpc_client
-from runtime.transport.grpc.replay_client import build_replay_grpc_client
-from runtime.transport.grpc.replay_service import (
-    ReplayIngressServerRuntime,
-    build_replay_ingress_server_first_available,
-)
-from runtime.transport.grpc.server import build_grpc_server_first_available
 from runtime.transport.http.stop_control_server import StopControlHttpServer
 from runtime.transport.manager_client import build_manager_client
 
@@ -171,99 +160,6 @@ def _print_startup_validation_error(exc: Exception) -> None:
     print(f"startup_validation_failed: {exc}", flush=True)
 
 
-def _grpc_target_port(grpc_target: str) -> int | None:
-    t = grpc_target.strip()
-    if ":" not in t:
-        return None
-    _, _, port_s = t.rpartition(":")
-    try:
-        return int(port_s)
-    except ValueError:
-        return None
-
-
-def _worker_control_bind_candidates(settings: Settings) -> tuple[str, list[str]]:
-    primary = (settings.worker_control_grpc_bind or "127.0.0.1:50051").strip()
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    def add(addr: str) -> None:
-        a = addr.strip()
-        if a and a not in seen:
-            seen.add(a)
-            ordered.append(a)
-
-    add(primary)
-    extra_raw = (settings.worker_control_grpc_fallback_ports or "").strip()
-    if extra_raw:
-        for part in extra_raw.split(","):
-            add(part)
-        return primary, ordered
-
-    if settings.worker_control_grpc_no_fallback:
-        return primary, ordered
-
-    if ":" in primary:
-        host, _, port_s = primary.rpartition(":")
-        try:
-            base_port = int(port_s)
-        except ValueError:
-            return primary, ordered
-        if base_port != 0:
-            for delta in range(1, 10):
-                add(f"{host}:{base_port + delta}")
-        add(f"{host}:0")
-    return primary, ordered
-
-
-def _replay_ingress_bind_candidates(settings: Settings) -> tuple[str, list[str]]:
-    primary = (settings.replay_ingress_grpc_bind or "127.0.0.1:50061").strip()
-    ordered: list[str] = []
-    seen: set[str] = set()
-
-    def add(addr: str) -> None:
-        a = addr.strip()
-        if a and a not in seen:
-            seen.add(a)
-            ordered.append(a)
-
-    add(primary)
-    extra_raw = (settings.replay_ingress_grpc_fallback_ports or "").strip()
-    if extra_raw:
-        for part in extra_raw.split(","):
-            add(part)
-        return primary, ordered
-
-    if settings.replay_ingress_grpc_no_fallback:
-        return primary, ordered
-
-    if ":" in primary:
-        host, _, port_s = primary.rpartition(":")
-        try:
-            base_port = int(port_s)
-        except ValueError:
-            return primary, ordered
-        if base_port != 0:
-            for delta in range(1, 10):
-                add(f"{host}:{base_port + delta}")
-        add(f"{host}:0")
-    return primary, ordered
-
-
-def _effective_replay_listen_display(rt: ReplayIngressServerRuntime) -> str:
-    _host, sep, port_str = rt.bind_address.rpartition(":")
-    if sep and port_str == "0" and rt.port > 0:
-        return f"{_host}:{rt.port}"
-    return rt.bind_address
-
-
-def _effective_worker_control_listen_display(*, bind_address: str, port: int) -> str:
-    _host, sep, port_str = bind_address.rpartition(":")
-    if sep and port_str == "0" and port > 0:
-        return f"{_host}:{port}"
-    return bind_address
-
-
 def main() -> None:
     minimal_env = validate_minimal_env_from_environ()
     srm_env_report = report_minimal_env_validation_to_srm(minimal_env)
@@ -310,55 +206,18 @@ def main() -> None:
         heartbeat_timeout_seconds=settings.runtime_manager_heartbeat_timeout_seconds,
     )
 
-    replay_client = build_replay_grpc_client(
-        target=settings.replay_worker_grpc_target,
-        timeout_seconds=settings.replay_grpc_timeout_seconds,
-    )
-    oms_client = build_oms_grpc_client(
-        target=settings.risk_grpc_target,
-        timeout_seconds=settings.risk_grpc_timeout_seconds,
-    )
-    if oms_client is not None:
-        print(
-            "order intent egress: risk-service gRPC "
-            f"{settings.risk_grpc_target!r} "
-            f"(timeout={settings.risk_grpc_timeout_seconds}s)",
-            flush=True,
-        )
-    else:
-        print(
-            "order intent egress: SWR_RISK_GRPC_TARGET is not set; "
-            "SDK order intents will be unavailable until it is configured.",
-            flush=True,
-        )
-    historical_client = build_historical_data_grpc_client(
-        target=settings.historical_data_grpc_target,
-        timeout_seconds=settings.historical_data_grpc_timeout_seconds,
-    )
-    print_historical_data_service_connectivity_at_startup(
-        settings.historical_data_grpc_target,
-        historical_client,
-        probe_timeout_seconds=min(
-            5.0, float(settings.historical_data_grpc_timeout_seconds)
-        ),
-    )
     container = build_dependency_container(
         settings,
         manager_client=manager_client,
-        replay_client=replay_client,
-        oms_client=oms_client,
-        historical_data_client=historical_client,
     )
-    control_app = WorkerControlApplicationImpl(
+    stop_application = WorkerStopApplicationImpl(
         launch_spec=container.launch_spec,
         lifecycle_service=container.lifecycle_service,
         worker_app=container.worker_app,
     )
-    lifecycle = container.lifecycle_service
-    worker_app = container.worker_app
     shutdown_coordinator = CooperativeShutdownCoordinator(
-        lifecycle=lifecycle,
-        worker_app=worker_app,
+        runtime_id=container.launch_spec.runtime_id,
+        stop_application=stop_application,
     )
     if install_sigterm_handler(shutdown_coordinator):
         print(
@@ -383,64 +242,11 @@ def main() -> None:
             flush=True,
         )
 
-    preferred_control, control_candidates = _worker_control_bind_candidates(settings)
-    grpc_control = None
-    replay_server = None
     try:
-        grpc_control = build_grpc_server_first_available(
-            application=control_app,
-            bind_candidates=control_candidates,
-        )
-        grpc_control.start()
-        control_listen = _effective_worker_control_listen_display(
-            bind_address=grpc_control.bind_address,
-            port=grpc_control.port,
-        )
-        print(
-            f"worker control gRPC (WorkerControlService) on {control_listen} "
-            f"(actual_port={grpc_control.port}, pid={os.getpid()})",
-            flush=True,
-        )
-        if control_listen != preferred_control:
-            print(
-                "worker control: preferred bind "
-                f"{preferred_control!r} was not used; set "
-                "SWR_WORKER_CONTROL_GRPC_TARGET (or mock --worker-control-target) to "
-                f"{control_listen!r}.",
-                flush=True,
-            )
-        if settings.launch_spec.mode.value == "BACKTEST":
-            preferred, candidates = _replay_ingress_bind_candidates(settings)
-            replay_server = build_replay_ingress_server_first_available(
-                application=container.lifecycle_service,
-                bind_candidates=candidates,
-            )
-            if replay_server.port > 0:
-                replay_server.start()
-                listen_display = _effective_replay_listen_display(replay_server)
-                print(
-                    f"replay ingress gRPC server listening at {listen_display} (pid={os.getpid()})",
-                    flush=True,
-                )
-                if listen_display != preferred:
-                    print(
-                        f"replay ingress: preferred bind {preferred!r} was not used; "
-                        f"set mock --worker-replay-target (or sender --target) to {listen_display!r}.",
-                        flush=True,
-                    )
-            else:
-                print(
-                    f"Warning: failed to bind replay ingress gRPC server (candidates={candidates!r})",
-                    flush=True,
-                )
         container.worker_app.run()
     finally:
         if stop_http_server is not None:
             stop_http_server.stop()
-        if grpc_control is not None:
-            grpc_control.stop(5.0)
-        if replay_server is not None and replay_server.port > 0:
-            replay_server.stop(grace_seconds=3.0)
 
 
 if __name__ == "__main__":

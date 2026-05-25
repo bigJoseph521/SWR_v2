@@ -8,6 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+from runtime.application.worker_stop_application import WorkerStopTargetMismatchError
 from runtime.domain.errors import WorkerInternalCallerNotAllowedError
 from runtime.transport.internal.auth import (
     parse_internal_auth_metadata,
@@ -125,6 +126,15 @@ class StopControlHttpServer:
                 reason = str(payload.get("reason", "") or "")
                 try:
                     body = on_stop(reason)
+                except WorkerStopTargetMismatchError as exc:
+                    self._json_response(
+                        403,
+                        {
+                            "error": "forbidden",
+                            "message": str(exc),
+                        },
+                    )
+                    return
                 except StopAlreadyInProgress as exc:
                     reject_body = (
                         on_reject("conflict", str(exc))
